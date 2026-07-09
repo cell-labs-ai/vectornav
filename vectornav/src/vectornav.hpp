@@ -10,9 +10,11 @@
 #ifndef VECTORNAV__VECTORNAV_HPP_
 #define VECTORNAV__VECTORNAV_HPP_
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 
 // ROS2
 #include <rclcpp/rclcpp.hpp>
@@ -139,7 +141,13 @@ namespace vectornav {
 
     /// Action servers for calibration
     rclcpp_action::Server<vectornav_msgs::action::MagCal>::SharedPtr server_mag_cal_;
+    // Joined (not detached) so the destructor can't disconnect the serial
+    // handle while execute_cal is still reading it. stopping_ bounds the join;
+    // cal_running_ is the busy gate (the thread id can't be — a finished thread
+    // keeps its id until joined).
     std::thread action_thread_;
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> cal_running_{false};
 
   };
 }

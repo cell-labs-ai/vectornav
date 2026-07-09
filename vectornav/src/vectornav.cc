@@ -184,6 +184,12 @@ Vectornav::Vectornav(const rclcpp::NodeOptions & options) : Node("vectornav", op
 
 Vectornav::~Vectornav()
 {
+  // Stop a running calibration BEFORE touching vs_ — execute_cal reads the
+  // serial handle every iteration; disconnecting under it is a use-after-free.
+  stopping_ = true;
+  if (action_thread_.joinable()) {
+    action_thread_.join();
+  }
   if (reconnect_timer_) {
     reconnect_timer_->cancel();
     reconnect_timer_.reset();
@@ -245,8 +251,10 @@ rclcpp_action::GoalResponse Vectornav::handle_cal_goal(
 {
   RCLCPP_INFO(get_logger(), "Temporarily stopping sensor streaming for magnetic calibration");
 
-  // check and make sure we are not already doing it
-  if (std::thread::id() == action_thread_.get_id() && vs_->verifySensorConnectivity()) {
+  // check and make sure we are not already doing it (cal_running_, not the thread id:
+  // a finished-but-not-yet-joined thread keeps a non-default id, which would reject
+  // every calibration after the first)
+  if (!cal_running_.load() && vs_->verifySensorConnectivity()) {
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
   }
   RCLCPP_WARN(get_logger(), "Magnetic calibration already in progress, rejecting request");
@@ -262,9 +270,17 @@ rclcpp_action::CancelResponse Vectornav::handle_cal_cancel(const std::shared_ptr
 
 void Vectornav::handle_cal_accept(const std::shared_ptr<MagCalGH> goal_handle)
 {
-  // send the task execution off to the child thread
-  action_thread_ = std::thread{std::bind(&Vectornav::execute_cal, this, _1), goal_handle};
-  action_thread_.detach();
+  // A previous goal's thread has finished (cal_running_ gated the goal), so this join
+  // is instant; the destructor joins a live one. cal_running_ flips before spawn so a
+  // racing goal can't slip between the gate check and the thread start.
+  if (action_thread_.joinable()) {
+    action_thread_.join();
+  }
+  cal_running_ = true;
+  action_thread_ = std::thread{[this, goal_handle]() {
+    execute_cal(goal_handle);
+    cal_running_ = false;
+  }};
 }
 
 void Vectornav::execute_cal(const std::shared_ptr<MagCalGH> goal_handle)
@@ -346,7 +362,7 @@ void Vectornav::execute_cal(const std::shared_ptr<MagCalGH> goal_handle)
   auto lastComp = vs_->readCalculatedMagnetometerCalibration();
 
   // collect samples until converge
-  while (calSamples < 1000 && !goal_handle->is_canceling()) {
+  while (calSamples < 1000 && !goal_handle->is_canceling() && !stopping_) {
     // increment the sample counter
     calSamples++;
 
@@ -415,6 +431,13 @@ void Vectornav::execute_cal(const std::shared_ptr<MagCalGH> goal_handle)
 
     // wait a bit
     loopRate.sleep();
+  }
+
+  if (stopping_) {
+    // Node shutting down: no terminal state, no further serial IO — the
+    // destructor owns the handle from here.
+    RCLCPP_WARN(get_logger(), "Mag cal abandoned: node shutting down");
+    return;
   }
 
   //if we exited normally and are not cancelling
